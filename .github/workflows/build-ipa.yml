@@ -1,0 +1,117 @@
+name: Build IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "URL to a decrypted Spotify IPA file"
+        required: true
+        type: string
+
+env:
+  SWIFTPROTOBUF_VERSION: "1.29.0"
+
+jobs:
+  build:
+    runs-on: macos-latest
+    env:
+      THEOS: ${{ github.workspace }}/theos
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '16.2.0'
+
+      - name: Setup Theos
+        uses: actions/checkout@v4
+        with:
+          repository: theos/theos
+          path: ${{ github.workspace }}/theos
+          submodules: recursive
+
+      - name: Install Dependencies
+        run: |
+          brew install make dpkg ldid
+          echo "$(brew --prefix make)/libexec/gnubin" >> $GITHUB_PATH
+
+      - name: Copy SwiftProtobuf for Theos (rootful)
+        run: |
+          mkdir swiftprotobuf && cd "$_"
+          wget -q https://github.com/whoeevee/swift-protobuf/releases/download/${{ env.SWIFTPROTOBUF_VERSION }}/org.swift.protobuf.swiftprotobuf_${{ env.SWIFTPROTOBUF_VERSION }}_iphoneos-arm.deb
+          ar -x org.swift.protobuf.swiftprotobuf_${{ env.SWIFTPROTOBUF_VERSION }}_iphoneos-arm.deb
+          tar -xf data.tar.lzma
+          cp -r Library/Frameworks/SwiftProtobuf.framework $THEOS/lib
+
+      - name: Copy SwiftProtobuf for Theos (rootless)
+        run: |
+          mkdir swiftprotobuf-rootless && cd "$_"
+          wget -q https://github.com/whoeevee/swift-protobuf/releases/download/${{ env.SWIFTPROTOBUF_VERSION }}/org.swift.protobuf.swiftprotobuf_${{ env.SWIFTPROTOBUF_VERSION }}_iphoneos-arm64.deb
+          ar -x org.swift.protobuf.swiftprotobuf_${{ env.SWIFTPROTOBUF_VERSION }}_iphoneos-arm64.deb
+          tar -xf data.tar.lzma
+          cp -r var/jb/Library/Frameworks/SwiftProtobuf.framework $THEOS/lib/iphone/rootless
+
+      - name: Build EeveeSpotify tweak (rootful)
+        run: |
+          make package FINALPACKAGE=1
+          echo "EEVEE_DEB=$(find packages -not -name '*debug*' -name '*.deb' | head -1 | xargs basename)" >> $GITHUB_ENV
+
+      - name: Download and Validate Spotify IPA
+        run: |
+          wget "${{ inputs.ipa_url }}" --no-verbose -O spotify.ipa
+          file_type=$(file --mime-type -b spotify.ipa)
+          if [[ "$file_type" != "application/x-ios-app" && "$file_type" != "application/zip" ]]; then
+            echo "::error::Not a valid IPA file. Detected: $file_type"
+            exit 1
+          fi
+          SPOTIFY_VERSION=$(unzip -p spotify.ipa 'Payload/*/Info.plist' | plutil -extract CFBundleShortVersionString raw -)
+          echo "SPOTIFY_VERSION=$SPOTIFY_VERSION" >> $GITHUB_ENV
+
+      - name: Download SwiftProtobuf DEB for injection
+        run: |
+          wget -q https://github.com/whoeevee/swift-protobuf/releases/download/${{ env.SWIFTPROTOBUF_VERSION }}/org.swift.protobuf.swiftprotobuf_${{ env.SWIFTPROTOBUF_VERSION }}_iphoneos-arm.deb
+          echo "SWIFTPROTOBUF_DEB=org.swift.protobuf.swiftprotobuf_${{ env.SWIFTPROTOBUF_VERSION }}_iphoneos-arm.deb" >> $GITHUB_ENV
+
+      - name: Download OpenSpotifySafariExtension
+        run: |
+          git clone --depth=1 https://github.com/BillyCurtis/OpenSpotifySafariExtension
+          echo "SAFARI_APPEX=OpenSpotifySafariExtension/OpenSpotifySafariExtension.appex" >> $GITHUB_ENV
+
+      - name: Setup ivinject
+        run: |
+          git clone --depth=1 https://github.com/whoeevee/ivinject.git
+          cp -r ./ivinject/KnownFrameworks ~/.ivinject
+          wget -q https://github.com/whoeevee/ivinject/releases/download/first/ivinject-arm64
+          sudo mv ivinject-arm64 /usr/local/bin/ivinject-arm64
+          sudo chmod +x /usr/local/bin/ivinject-arm64
+
+      - name: Setup ipapatch
+        run: |
+          wget -q https://github.com/asdfzxcvbn/ipapatch/releases/download/v2.1.0/ipapatch.macos-arm64
+          sudo mv ipapatch.macos-arm64 /usr/local/bin/ipapatch
+          sudo chmod +x /usr/local/bin/ipapatch
+
+      - name: Set output filenames
+        run: |
+          EEVEE_VERSION=$(grep '^Version:' control | awk '{print $2}')
+          echo "IPA_NAME=EeveeSpotify-${EEVEE_VERSION}-Spotify-${SPOTIFY_VERSION}.ipa" >> $GITHUB_ENV
+          echo "IPA_PATCHED_NAME=EeveeSpotify-${EEVEE_VERSION}-Spotify-${SPOTIFY_VERSION}-patched.ipa" >> $GITHUB_ENV
+
+      - name: Create EeveeSpotify IPA
+        run: |
+          ivinject-arm64 spotify.ipa "$IPA_NAME" \
+            -i "packages/$EEVEE_DEB" "$SWIFTPROTOBUF_DEB" "$SAFARI_APPEX" \
+            -s - -d --level Optimal
+
+      - name: Create Patched IPA
+        run: ipapatch -input "$IPA_NAME" -output "$IPA_PATCHED_NAME"
+
+      - name: Upload IPAs as artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: EeveeSpotify-IPAs
+          path: |
+            ${{ env.IPA_NAME }}
+            ${{ env.IPA_PATCHED_NAME }}
+          if-no-files-found: error
